@@ -1848,6 +1848,7 @@ void menuHandler::environmentTelemetrySourceMenu()
             return;
         }
 
+        const auto previousSource = EnvironmentTelemetryModule::getDisplaySource();
         if (selected == LocalSensor) {
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::LocalSensor);
         } else if (selected == Mesh) {
@@ -1856,6 +1857,9 @@ void menuHandler::environmentTelemetrySourceMenu()
             EnvironmentTelemetryModule::setDisplaySource(EnvironmentTelemetryModule::DisplaySource::FavoriteNodesOnly);
         }
 
+        if (EnvironmentTelemetryModule::getDisplaySource() != previousSource) {
+            saveUIConfig();
+        }
         screen->runNow();
     };
     screen->showOverlayBanner(bannerOptions);
