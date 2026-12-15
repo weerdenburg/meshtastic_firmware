@@ -569,6 +569,10 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     // === Show "No Telemetry" if no data available ===
     if (!lastMeasurementPacket) {
         display->drawString(x, currentY, "No Telemetry");
+        if (getDisplaySource() == DisplaySource::LocalSensor && !moduleConfig.telemetry.environment_measurement_enabled &&
+            !ENVIRONMENTAL_TELEMETRY_MODULE_ENABLE) {
+            display->drawString(x, currentY + rowHeight, "Local sensor disabled");
+        }
         return;
     }
 
