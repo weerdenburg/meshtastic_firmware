@@ -7,14 +7,18 @@
 #include "UIRenderer.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
+#include "graphics/TFTColorRegions.h"
+#include "graphics/TFTPalette.h"
 #include "graphics/images.h"
 #include "input/RotaryEncoderInterruptImpl1.h"
 #include "input/UpDownInterruptImpl1.h"
+#include "mesh/Throttle.h"
 #if HAS_BUTTON
 #include "input/ButtonThread.h"
 #endif
 #include "main.h"
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 #if HAS_TRACKBALL
@@ -52,16 +56,417 @@ bool NotificationRenderer::pauseBanner = false;
 notificationTypeEnum NotificationRenderer::current_notification_type = notificationTypeEnum::none;
 uint32_t NotificationRenderer::numDigits = 0;
 uint32_t NotificationRenderer::currentNumber = 0;
+int16_t NotificationRenderer::signedDecimalValueTenths = 0;
+int16_t NotificationRenderer::signedDecimalMinTenths = -999;
+int16_t NotificationRenderer::signedDecimalMaxTenths = 999;
+bool NotificationRenderer::signedDecimalIsNegative = false;
+char NotificationRenderer::alphanumericValue[16] = {0};
 VirtualKeyboard *NotificationRenderer::virtualKeyboard = nullptr;
 std::function<void(const std::string &)> NotificationRenderer::textInputCallback = nullptr;
 
-uint32_t pow_of_10(uint32_t n)
+char graphics::NotificationRenderer::alertBannerLines[MAX_LINES + 1][64] = {};
+uint8_t graphics::NotificationRenderer::alertBannerLineCount = 0;
+graphics::NotificationRenderer::BannerFont graphics::NotificationRenderer::alertBannerLineFonts[MAX_LINES + 1] = {};
+
+static inline graphics::NotificationRenderer::BannerFont parseFontTagPrefix(const char *&p)
 {
-    uint32_t ret = 1;
-    for (uint32_t i = 0; i < n; i++) {
-        ret *= 10;
+    // Tags must be at the start of the line:
+    // [S] small, [M] medium, [L] large
+    if (p && p[0] == '[' && p[1] != '\0' && p[2] == ']') {
+        char t = p[1];
+        if (t == 'S') {
+            p += 3;
+            return graphics::NotificationRenderer::BANNER_FONT_SMALL;
+        }
+        if (t == 'M') {
+            p += 3;
+            return graphics::NotificationRenderer::BANNER_FONT_MEDIUM;
+        }
+        if (t == 'L') {
+            p += 3;
+            return graphics::NotificationRenderer::BANNER_FONT_LARGE;
+        }
     }
-    return ret;
+    return graphics::NotificationRenderer::BANNER_FONT_DEFAULT;
+}
+
+static inline const uint8_t *fontForBannerLine(graphics::NotificationRenderer::BannerFont f)
+{
+    switch (f) {
+    case graphics::NotificationRenderer::BANNER_FONT_SMALL:
+        return FONT_SMALL;
+    case graphics::NotificationRenderer::BANNER_FONT_MEDIUM:
+        return FONT_MEDIUM;
+    case graphics::NotificationRenderer::BANNER_FONT_LARGE:
+        return FONT_LARGE;
+    case graphics::NotificationRenderer::BANNER_FONT_DEFAULT:
+    default:
+        return FONT_SMALL;
+    }
+}
+
+static inline uint8_t effectiveLineHeightForBannerLine(graphics::NotificationRenderer::BannerFont f)
+{
+    uint8_t height = FONT_HEIGHT_SMALL;
+    switch (f) {
+    case graphics::NotificationRenderer::BANNER_FONT_MEDIUM:
+        height = FONT_HEIGHT_MEDIUM;
+        break;
+    case graphics::NotificationRenderer::BANNER_FONT_LARGE:
+        height = FONT_HEIGHT_LARGE;
+        break;
+    case graphics::NotificationRenderer::BANNER_FONT_SMALL:
+    case graphics::NotificationRenderer::BANNER_FONT_DEFAULT:
+    default:
+        height = FONT_HEIGHT_SMALL;
+        break;
+    }
+    return (height > 3) ? (height - 3) : height;
+}
+
+const char *graphics::NotificationRenderer::resolveBannerLine(uint16_t lineIndex, const char *rawLine, BannerFont &lineFont)
+{
+    lineFont = BANNER_FONT_DEFAULT;
+    bool tagAware = (current_notification_type == notificationTypeEnum::text_banner ||
+                     current_notification_type == notificationTypeEnum::pairing_pin) &&
+                    alertBannerOptions == 0;
+    if (!tagAware)
+        return rawLine;
+    if (lineIndex < alertBannerLineCount) {
+        lineFont = alertBannerLineFonts[lineIndex];
+        return alertBannerLines[lineIndex];
+    }
+    // The parsed-line cache doesn't cover this line (the banner text was stored without a
+    // re-parse, or a draw raced the parse from another task): strip the tag here too, so it
+    // acts as a font change and never renders as literal text - the BLE pair PIN banner
+    // prefixes its PIN line with [M].
+    lineFont = parseFontTagPrefix(rawLine);
+    return rawLine;
+}
+
+void graphics::NotificationRenderer::parseBannerMessageWithFonts(const char *message)
+{
+    alertBannerLineCount = 0;
+    for (uint8_t i = 0; i < (MAX_LINES + 1); i++) {
+        alertBannerLines[i][0] = '\0';
+        alertBannerLineFonts[i] = BANNER_FONT_DEFAULT;
+    }
+
+    if (!message || !message[0]) {
+        return;
+    }
+
+    const char *p = message;
+
+    while (*p && alertBannerLineCount < (MAX_LINES + 1)) {
+        const char *lineStart = p;
+        while (*p && *p != '\n') {
+            p++;
+        }
+
+        char tmp[64] = {0};
+        size_t len = (size_t)(p - lineStart);
+        if (len > (sizeof(tmp) - 1)) {
+            len = sizeof(tmp) - 1;
+        }
+        memcpy(tmp, lineStart, len);
+        tmp[len] = '\0';
+
+        // Tag at start
+        const char *tp = tmp;
+        BannerFont f = parseFontTagPrefix(tp);
+        alertBannerLineFonts[alertBannerLineCount] = f;
+
+        // Store stripped text
+        strncpy(alertBannerLines[alertBannerLineCount], tp, sizeof(alertBannerLines[0]) - 1);
+        alertBannerLines[alertBannerLineCount][sizeof(alertBannerLines[0]) - 1] = '\0';
+        alertBannerLineCount++;
+
+        if (*p == '\n') {
+            p++;
+        }
+    }
+}
+
+struct NumericSlotPickerState {
+    std::vector<uint8_t> digits;
+    bool hasSign = false;
+    bool isNegative = false;
+    uint8_t decimalDigits = 0;
+    int32_t minValue = 0;
+    int32_t maxValue = 0;
+};
+
+int32_t maxValueForDigits(uint8_t digitCount)
+{
+    int64_t value = 0;
+    for (uint8_t i = 0; i < digitCount; i++) {
+        value = (value * 10) + 9;
+        if (value > std::numeric_limits<int32_t>::max()) {
+            return std::numeric_limits<int32_t>::max();
+        }
+    }
+    return static_cast<int32_t>(value);
+}
+
+uint8_t pickerSlotCount(const NumericSlotPickerState &state)
+{
+    return static_cast<uint8_t>(state.digits.size() + (state.hasSign ? 1 : 0));
+}
+
+int32_t clampPickerValue(int32_t value, int32_t minValue, int32_t maxValue)
+{
+    if (value < minValue) {
+        return minValue;
+    }
+    if (value > maxValue) {
+        return maxValue;
+    }
+    return value;
+}
+
+uint32_t combinePickerDigits(const std::vector<uint8_t> &digits)
+{
+    uint32_t value = 0;
+    for (const uint8_t digit : digits) {
+        value = (value * 10) + digit;
+    }
+    return value;
+}
+
+void splitPickerDigits(uint32_t value, std::vector<uint8_t> &digits)
+{
+    if (digits.empty()) {
+        return;
+    }
+
+    for (int i = static_cast<int>(digits.size()) - 1; i >= 0; i--) {
+        digits[static_cast<size_t>(i)] = static_cast<uint8_t>(value % 10);
+        value /= 10;
+    }
+}
+
+int32_t composePickerValue(const NumericSlotPickerState &state)
+{
+    int64_t value = static_cast<int64_t>(combinePickerDigits(state.digits));
+    if (state.hasSign && state.isNegative && value != 0) {
+        value = -value;
+    }
+    return clampPickerValue(static_cast<int32_t>(value), state.minValue, state.maxValue);
+}
+
+void normalizePickerState(NumericSlotPickerState &state)
+{
+    const bool keepNegativeZero = state.isNegative;
+    const int32_t clampedValue = composePickerValue(state);
+    const uint32_t absValue =
+        (clampedValue < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(clampedValue)) : static_cast<uint32_t>(clampedValue);
+    splitPickerDigits(absValue, state.digits);
+
+    if (!state.hasSign) {
+        state.isNegative = false;
+        return;
+    }
+
+    if (clampedValue < 0) {
+        state.isNegative = true;
+    } else if (clampedValue > 0) {
+        state.isNegative = false;
+    } else {
+        // Keep selected sign for zero so users can pick +/- before entering digits.
+        state.isNegative = keepNegativeZero;
+    }
+}
+
+bool isPickerIncrementEvent(uint8_t eventType)
+{
+    return eventType == INPUT_BROKER_UP || eventType == INPUT_BROKER_ALT_PRESS || eventType == INPUT_BROKER_UP_LONG;
+}
+
+bool isPickerDecrementEvent(uint8_t eventType)
+{
+    return eventType == INPUT_BROKER_DOWN || eventType == INPUT_BROKER_USER_PRESS || eventType == INPUT_BROKER_DOWN_LONG;
+}
+
+void applyPickerDelta(NumericSlotPickerState &state, int8_t selectedSlot, int8_t delta)
+{
+    const uint8_t slotCount = pickerSlotCount(state);
+    if (selectedSlot < 0 || selectedSlot >= static_cast<int8_t>(slotCount)) {
+        return;
+    }
+
+    if (state.hasSign && selectedSlot == 0) {
+        state.isNegative = !state.isNegative;
+        normalizePickerState(state);
+        return;
+    }
+
+    const int8_t digitOffset = state.hasSign ? 1 : 0;
+    const int8_t digitIndex = selectedSlot - digitOffset;
+    if (digitIndex < 0 || digitIndex >= static_cast<int8_t>(state.digits.size())) {
+        return;
+    }
+
+    uint8_t &digit = state.digits[static_cast<size_t>(digitIndex)];
+    if (delta > 0) {
+        digit = static_cast<uint8_t>((digit + 1) % 10);
+    } else {
+        digit = static_cast<uint8_t>((digit == 0) ? 9 : (digit - 1));
+    }
+    normalizePickerState(state);
+}
+
+bool applyPickerKeypress(NumericSlotPickerState &state, int8_t selectedSlot, char key)
+{
+    const uint8_t slotCount = pickerSlotCount(state);
+    if (selectedSlot < 0 || selectedSlot >= static_cast<int8_t>(slotCount)) {
+        return false;
+    }
+
+    if (state.hasSign && selectedSlot == 0 && (key == '+' || key == '-')) {
+        state.isNegative = (key == '-');
+        normalizePickerState(state);
+        return true;
+    }
+
+    if (key < '0' || key > '9') {
+        return false;
+    }
+
+    const int8_t digitOffset = state.hasSign ? 1 : 0;
+    const int8_t digitIndex = selectedSlot - digitOffset;
+    if (digitIndex < 0 || digitIndex >= static_cast<int8_t>(state.digits.size())) {
+        return false;
+    }
+
+    state.digits[static_cast<size_t>(digitIndex)] = static_cast<uint8_t>(key - '0');
+    normalizePickerState(state);
+    return true;
+}
+
+void parseBannerLines(const char *lineStarts[MAX_LINES + 1], uint16_t &lineCount)
+{
+    lineCount = 0;
+    char *alertEnd = NotificationRenderer::alertBannerMessage +
+                     strnlen(NotificationRenderer::alertBannerMessage, sizeof(NotificationRenderer::alertBannerMessage));
+    lineStarts[lineCount] = NotificationRenderer::alertBannerMessage;
+    while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
+        lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
+        if (lineStarts[lineCount + 1][0] == '\n') {
+            lineStarts[lineCount + 1] += 1;
+        }
+        lineCount++;
+    }
+}
+
+void buildNumericPickerDisplay(const NumericSlotPickerState &state, std::string &formattedValue,
+                               std::vector<int16_t> &slotCharIndexBySlot)
+{
+    const uint8_t slotCount = pickerSlotCount(state);
+    slotCharIndexBySlot.assign(slotCount, -1);
+
+    formattedValue = " ";
+    formattedValue.reserve(24);
+    int8_t slot = 0;
+
+    if (state.hasSign) {
+        slotCharIndexBySlot[slot++] = static_cast<int16_t>(formattedValue.size());
+        formattedValue += state.isNegative ? '-' : '+';
+        formattedValue += ' ';
+    }
+
+    const size_t digitCount = state.digits.size();
+    const size_t decimalBreak =
+        (state.decimalDigits > 0 && state.decimalDigits < digitCount) ? (digitCount - state.decimalDigits) : digitCount;
+    for (size_t i = 0; i < digitCount; i++) {
+        slotCharIndexBySlot[slot++] = static_cast<int16_t>(formattedValue.size());
+        formattedValue += static_cast<char>('0' + state.digits[i]);
+        formattedValue += ' ';
+
+        if (state.decimalDigits > 0 && i + 1 == decimalBreak) {
+            formattedValue += '.';
+            formattedValue += ' ';
+        }
+    }
+}
+
+// Number picker renderer
+// Reuse by building `formattedValue` as displayed, and mapping each editable slot
+// to its character index in that string via `slotCharIndexBySlot`.
+void NumberPicker(OLEDDisplay *display, OLEDDisplayUiState *state, const char *lineStarts[MAX_LINES + 1], uint16_t lineCount,
+                  const std::string &formattedValue, const int16_t *slotCharIndexBySlot, uint8_t slotCount, int8_t selectedSlot)
+{
+    if (formattedValue.empty() || slotCharIndexBySlot == nullptr || slotCount == 0) {
+        return;
+    }
+
+    std::string spacer(formattedValue.size(), ' ');
+    uint16_t totalLines = lineCount + 3;
+    const char *linePointers[totalLines + 1] = {0};
+    for (uint16_t i = 0; i < lineCount; i++) {
+        linePointers[i] = lineStarts[i];
+    }
+    const uint16_t topGuideLineIndex = lineCount;
+    linePointers[lineCount++] = spacer.c_str();
+    const uint16_t valueLineIndex = lineCount;
+    linePointers[lineCount++] = formattedValue.c_str();
+    const uint16_t bottomGuideLineIndex = lineCount;
+    linePointers[lineCount++] = spacer.c_str();
+
+    NotificationRenderer::drawNotificationBox(display, state, linePointers, totalLines, 0);
+
+    constexpr uint16_t hPadding = 5;
+    constexpr uint16_t vPadding = 2;
+    uint16_t maxWidth = 0;
+    uint16_t lineWidths[MAX_LINES + 3] = {0};
+    for (uint16_t i = 0; i < totalLines; i++) {
+        const uint16_t lineLength = static_cast<uint16_t>(strlen(linePointers[i]));
+        lineWidths[i] = display->getStringWidth(linePointers[i], lineLength, true);
+        if (lineWidths[i] > maxWidth) {
+            maxWidth = lineWidths[i];
+        }
+    }
+
+    uint16_t boxWidth = hPadding * 2 + maxWidth;
+    uint16_t screenHeight = display->height();
+    uint8_t effectiveLineHeight = FONT_HEIGHT_SMALL - 3;
+    uint8_t visibleTotalLines = std::min<uint8_t>(totalLines, (screenHeight - vPadding * 2) / effectiveLineHeight);
+    uint16_t contentHeight = visibleTotalLines * effectiveLineHeight;
+    uint16_t boxHeight = contentHeight + vPadding * 2;
+    if (visibleTotalLines == 1) {
+        boxHeight += (currentResolution == ScreenResolution::High) ? 4 : 3;
+    }
+    int16_t boxLeft = (display->width() / 2) - (boxWidth / 2);
+    if (totalLines > visibleTotalLines) {
+        boxWidth += (currentResolution == ScreenResolution::High) ? 4 : 2;
+    }
+    int16_t boxTop = (display->height() / 2) - (boxHeight / 2);
+
+    const int selectedSlotClamped = std::max<int>(0, std::min<int>(selectedSlot, static_cast<int>(slotCount) - 1));
+    const int selectedCharIndex = slotCharIndexBySlot[selectedSlotClamped];
+    if (selectedCharIndex < 0 || selectedCharIndex >= static_cast<int>(formattedValue.size())) {
+        return;
+    }
+
+    int16_t valueTextX = boxLeft + (boxWidth - lineWidths[valueLineIndex]) / 2;
+    const uint16_t prefixWidth = display->getStringWidth(formattedValue.c_str(), selectedCharIndex, true);
+    const uint16_t slotCharWidth = display->getStringWidth(formattedValue.c_str() + selectedCharIndex, 1, true);
+    const int16_t slotCenterX = valueTextX + static_cast<int16_t>(prefixWidth + (slotCharWidth / 2));
+
+    int16_t topGuideY = boxTop + vPadding + (topGuideLineIndex * effectiveLineHeight);
+    int16_t bottomGuideY = boxTop + vPadding + (bottomGuideLineIndex * effectiveLineHeight);
+    const int16_t triHalfWidth = (currentResolution == ScreenResolution::High) ? 3 : 2;
+    const int16_t guideInsetY = 1;
+    const int16_t triHeight = std::max<int16_t>(2, static_cast<int16_t>((effectiveLineHeight - (guideInsetY * 2) - 1) / 2));
+    const int16_t topBaseY = topGuideY + effectiveLineHeight - guideInsetY - 1;
+    const int16_t topApexY = topBaseY - triHeight;
+    const int16_t bottomBaseY = bottomGuideY + guideInsetY;
+    const int16_t bottomApexY = bottomBaseY + triHeight;
+
+    display->setColor(WHITE);
+    display->fillTriangle(slotCenterX, topApexY, slotCenterX - triHalfWidth, topBaseY, slotCenterX + triHalfWidth, topBaseY);
+    display->fillTriangle(slotCenterX - triHalfWidth, bottomBaseY, slotCenterX + triHalfWidth, bottomBaseY, slotCenterX,
+                          bottomApexY);
 }
 
 // Used on boot when a certificate is being created
@@ -91,8 +496,6 @@ void NotificationRenderer::resetBanner()
     alertBannerMessage[0] = '\0';
     current_notification_type = notificationTypeEnum::none;
 
-    OnScreenKeyboardModule::instance().clearPopup();
-
     inEvent.inputEvent = INPUT_BROKER_NONE;
     inEvent.kbchar = 0;
     curSelected = 0;
@@ -114,12 +517,28 @@ void NotificationRenderer::resetBanner()
     }
 }
 
+// Split alertBannerMessage at '\n' into at most MAX_LINES line starts; returns the line count.
+static uint16_t splitBannerMessageLines(const char *lineStarts[MAX_LINES + 1])
+{
+    char *message = NotificationRenderer::alertBannerMessage;
+    char *alertEnd = message + strnlen(message, sizeof(NotificationRenderer::alertBannerMessage));
+    uint16_t lineCount = 0;
+    lineStarts[0] = message;
+    while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
+        lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
+        if (lineStarts[lineCount + 1][0] == '\n')
+            lineStarts[lineCount + 1] += 1;
+        lineCount++;
+    }
+    return lineCount;
+}
+
 void NotificationRenderer::drawBannercallback(OLEDDisplay *display, OLEDDisplayUiState *state)
 {
     // Handle text_input notifications first - they have their own timeout/banner logic
     if (current_notification_type == notificationTypeEnum::text_input) {
         // Check for timeout and reset if needed for text input
-        if (millis() > alertBannerUntil && alertBannerUntil > 0) {
+        if (alertBannerUntil > 0 && Throttle::deadlinePassed(alertBannerUntil)) {
             resetBanner();
             return;
         }
@@ -127,13 +546,24 @@ void NotificationRenderer::drawBannercallback(OLEDDisplay *display, OLEDDisplayU
         return;
     }
 
-    if (millis() > alertBannerUntil && alertBannerUntil > 0) {
+    // 0 means "no deadline set", and reads as long expired - test it first.
+    if (alertBannerUntil > 0 && Throttle::deadlinePassed(alertBannerUntil)) {
         resetBanner();
     }
 
     // Exit if no banner is showing or banner is paused
     if (!isOverlayBannerShowing() || pauseBanner) {
         return;
+    }
+
+    // Back (keyboard Esc, remote control) closes a menu; outside one it means the previous frame.
+    if (inEvent.inputEvent == INPUT_BROKER_BACK) {
+        inEvent.inputEvent = INPUT_BROKER_CANCEL;
+    }
+
+    // Compact panels: DOWN cancels menus instead of scrolling (covers every picker below).
+    if (graphics::isCompactPanel(display) && inEvent.inputEvent == INPUT_BROKER_DOWN) {
+        inEvent.inputEvent = INPUT_BROKER_CANCEL;
     }
 
     switch (current_notification_type) {
@@ -145,68 +575,107 @@ void NotificationRenderer::drawBannercallback(OLEDDisplay *display, OLEDDisplayU
         break;
     case notificationTypeEnum::text_banner:
     case notificationTypeEnum::selection_picker:
+    case notificationTypeEnum::pairing_pin:
+        // pairing_pin is rendered the same as text_banner - it's just a
+        // text banner. The split type exists only so the lockdown UI
+        // short-circuit in Screen.cpp can recognise the BLE pair-PIN
+        // banner as the one safe banner to composite over the LOCKED
+        // frame.
         drawAlertBannerOverlay(display, state);
         break;
     case notificationTypeEnum::node_picker:
         drawNodePicker(display, state);
         break;
+    case notificationTypeEnum::signed_decimal_picker:
+        drawSignedDecimalPicker(display, state);
+        break;
     case notificationTypeEnum::number_picker:
-        drawNumberPicker(display, state);
+    case notificationTypeEnum::hex_picker:
+    case notificationTypeEnum::alphanumeric_picker:
+        drawCharPicker(display, state);
         break;
     }
 }
 
-void NotificationRenderer::drawNumberPicker(OLEDDisplay *display, OLEDDisplayUiState *state)
+// Number, hex and alphanumeric pickers share one flow: UP/DOWN cycle the character under the cursor
+// through its charset, SELECT/RIGHT/LEFT move the cursor, a typed character is entered directly, and
+// stepping past the last position confirms.
+void NotificationRenderer::drawCharPicker(OLEDDisplay *display, OLEDDisplayUiState *state)
 {
-    const char *lineStarts[MAX_LINES + 1] = {0};
-    uint16_t lineCount = 0;
+    static const char HEX_CHARS[] = "0123456789ABCDEF";
+    static const char ALPHANUMERIC_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-    // Parse lines
-    char *alertEnd = alertBannerMessage + strnlen(alertBannerMessage, sizeof(alertBannerMessage));
-    lineStarts[lineCount] = alertBannerMessage;
+    const bool alphanumeric = current_notification_type == notificationTypeEnum::alphanumeric_picker;
+    const char *charset = alphanumeric ? ALPHANUMERIC_CHARS : HEX_CHARS;
+    const uint8_t base =
+        alphanumeric ? sizeof(ALPHANUMERIC_CHARS) - 1 : (current_notification_type == notificationTypeEnum::hex_picker ? 16 : 10);
+    const uint8_t positions = std::min<uint32_t>(numDigits, sizeof(alphanumericValue) - 1);
+    auto findChar = [&](char c) { return static_cast<const char *>(memchr(charset, c, base)); };
 
-    // Find lines
-    while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
-        lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
-        if (lineStarts[lineCount + 1][0] == '\n')
-            lineStarts[lineCount + 1] += 1;
-        lineCount++;
+    // Number and hex pickers keep their value packed in currentNumber; unpack it to one character per position.
+    char value[sizeof(alphanumericValue)];
+    if (alphanumeric) {
+        memcpy(value, alphanumericValue, positions);
+    } else {
+        uint32_t packed = currentNumber;
+        for (int i = positions - 1; i >= 0; i--) {
+            value[i] = HEX_CHARS[packed % base];
+            packed /= base;
+        }
     }
-    // modulo to extract
-    uint8_t this_digit = (currentNumber % (pow_of_10(numDigits - curSelected))) / (pow_of_10(numDigits - curSelected - 1));
+
     // Handle input
-    if (inEvent.inputEvent == INPUT_BROKER_UP || inEvent.inputEvent == INPUT_BROKER_ALT_PRESS ||
-        inEvent.inputEvent == INPUT_BROKER_UP_LONG) {
-        if (this_digit == 9) {
-            currentNumber -= 9 * (pow_of_10(numDigits - curSelected - 1));
-        } else {
-            currentNumber += (pow_of_10(numDigits - curSelected - 1));
+    const input_broker_event event = inEvent.inputEvent;
+    if (curSelected < static_cast<int8_t>(positions)) {
+        const char *current = findChar(value[curSelected]);
+        const int index = current ? current - charset : 0;
+        if (event == INPUT_BROKER_UP || event == INPUT_BROKER_ALT_PRESS || event == INPUT_BROKER_UP_LONG) {
+            value[curSelected] = charset[(index + 1) % base];
+        } else if (event == INPUT_BROKER_DOWN || event == INPUT_BROKER_USER_PRESS || event == INPUT_BROKER_DOWN_LONG) {
+            value[curSelected] = charset[(index + base - 1) % base];
+        } else if (event == INPUT_BROKER_ANYKEY) {
+            char k = inEvent.kbchar;
+            if (k >= 'a' && k <= 'z')
+                k = static_cast<char>(k - 'a' + 'A');
+            if (findChar(k)) { // direct keyboard entry
+                value[curSelected] = k;
+                curSelected++;
+            }
         }
-    } else if (inEvent.inputEvent == INPUT_BROKER_DOWN || inEvent.inputEvent == INPUT_BROKER_USER_PRESS ||
-               inEvent.inputEvent == INPUT_BROKER_DOWN_LONG) {
-        if (this_digit == 0) {
-            currentNumber += 9 * (pow_of_10(numDigits - curSelected - 1));
-        } else {
-            currentNumber -= (pow_of_10(numDigits - curSelected - 1));
-        }
-    } else if (inEvent.inputEvent == INPUT_BROKER_ANYKEY) {
-        if (inEvent.kbchar > 47 && inEvent.kbchar < 58) { // have a digit
-            currentNumber -= this_digit * (pow_of_10(numDigits - curSelected - 1));
-            currentNumber += (inEvent.kbchar - 48) * (pow_of_10(numDigits - curSelected - 1));
-            curSelected++;
-        }
-    } else if (inEvent.inputEvent == INPUT_BROKER_SELECT || inEvent.inputEvent == INPUT_BROKER_RIGHT) {
+    }
+    if (event == INPUT_BROKER_SELECT || event == INPUT_BROKER_RIGHT) {
         curSelected++;
-    } else if (inEvent.inputEvent == INPUT_BROKER_LEFT) {
+    } else if (event == INPUT_BROKER_LEFT) {
         curSelected--;
-    } else if ((inEvent.inputEvent == INPUT_BROKER_CANCEL || inEvent.inputEvent == INPUT_BROKER_ALT_LONG) &&
-               alertBannerUntil != 0) {
+    } else if ((event == INPUT_BROKER_CANCEL || event == INPUT_BROKER_ALT_LONG) && alertBannerUntil != 0) {
         resetBanner();
         return;
     }
-    if (curSelected == static_cast<int8_t>(numDigits)) {
-        alertBannerCallback(currentNumber);
-        resetBanner();
+    if (curSelected < 0)
+        curSelected = 0;
+
+    if (alphanumeric) {
+        memcpy(alphanumericValue, value, positions);
+    } else {
+        uint32_t packed = 0;
+        for (uint8_t i = 0; i < positions; i++)
+            packed = packed * base + (findChar(value[i]) - charset);
+        currentNumber = packed;
+    }
+
+    if (curSelected >= static_cast<int8_t>(positions)) {
+        if (alphanumeric) {
+            auto callback = textInputCallback; // capture before clearing to avoid re-entrancy surprises
+            std::string result(alphanumericValue, positions);
+            textInputCallback = nullptr;
+            resetBanner();
+            if (callback)
+                callback(result);
+        } else {
+            if (alertBannerCallback)
+                alertBannerCallback(currentNumber);
+            resetBanner();
+        }
         return;
     }
 
@@ -214,29 +683,95 @@ void NotificationRenderer::drawNumberPicker(OLEDDisplay *display, OLEDDisplayUiS
     if (alertBannerMessage[0] == '\0')
         return;
 
-    uint16_t totalLines = lineCount + 2;
-    const char *linePointers[totalLines + 1] = {0}; // this is sort of a dynamic allocation
-
-    // copy the linestarts to display to the linePointers holder
-    for (uint16_t i = 0; i < lineCount; i++) {
-        linePointers[i] = lineStarts[i];
+    // Message lines, then " 1 2 3 " with a " ^ _ _ " cursor row under it, then the nullptr terminator.
+    const char *linePointers[MAX_LINES + 3] = {0};
+    uint16_t lineCount = splitBannerMessageLines(linePointers);
+    char cells[2 * sizeof(alphanumericValue) + 1];
+    char cursor[sizeof(cells)];
+    cells[0] = cursor[0] = ' ';
+    for (uint8_t i = 0; i < positions; i++) {
+        cells[1 + 2 * i] = value[i];
+        cursor[1 + 2 * i] = (i == curSelected) ? '^' : '_';
+        cells[2 + 2 * i] = cursor[2 + 2 * i] = ' ';
     }
-    std::string digits = " ";
-    std::string arrowPointer = " ";
-    for (uint16_t i = 0; i < numDigits; i++) {
-        // Modulo minus modulo to return just the current number
-        digits += std::to_string((currentNumber % (pow_of_10(numDigits - i))) / (pow_of_10(numDigits - i - 1))) + " ";
-        if (curSelected == i) {
-            arrowPointer += "^ ";
-        } else {
-            arrowPointer += "_ ";
+    cells[1 + 2 * positions] = cursor[1 + 2 * positions] = '\0';
+    linePointers[lineCount] = cells;
+    linePointers[lineCount + 1] = cursor;
+    linePointers[lineCount + 2] = nullptr;
+
+    drawNotificationBox(display, state, linePointers, lineCount + 2, 0);
+}
+
+void NotificationRenderer::drawSignedDecimalPicker(OLEDDisplay *display, OLEDDisplayUiState *state)
+{
+    const char *lineStarts[MAX_LINES + 1] = {0};
+    uint16_t lineCount = 0;
+    parseBannerLines(lineStarts, lineCount);
+
+    NumericSlotPickerState pickerState;
+    pickerState.hasSign = true;
+    pickerState.decimalDigits = 1;
+    pickerState.minValue = signedDecimalMinTenths;
+    pickerState.maxValue = signedDecimalMaxTenths;
+    pickerState.digits.assign(3, 0); // XX.X format
+
+    const int32_t currentValue = static_cast<int32_t>(signedDecimalValueTenths);
+    if (currentValue < 0) {
+        pickerState.isNegative = true;
+    } else if (currentValue > 0) {
+        pickerState.isNegative = false;
+    } else {
+        pickerState.isNegative = signedDecimalIsNegative;
+    }
+    const uint32_t absValue =
+        (currentValue < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(currentValue)) : static_cast<uint32_t>(currentValue);
+    splitPickerDigits(absValue, pickerState.digits);
+    normalizePickerState(pickerState);
+
+    const uint8_t slotCount = pickerSlotCount(pickerState);
+    if (curSelected < 0) {
+        curSelected = 0;
+    } else if (curSelected > static_cast<int8_t>(slotCount)) {
+        curSelected = static_cast<int8_t>(slotCount);
+    }
+
+    if ((inEvent.inputEvent == INPUT_BROKER_CANCEL || inEvent.inputEvent == INPUT_BROKER_ALT_LONG) && alertBannerUntil != 0) {
+        resetBanner();
+        return;
+    }
+
+    if (isPickerIncrementEvent(inEvent.inputEvent)) {
+        applyPickerDelta(pickerState, curSelected, 1);
+    } else if (isPickerDecrementEvent(inEvent.inputEvent)) {
+        applyPickerDelta(pickerState, curSelected, -1);
+    } else if (inEvent.inputEvent == INPUT_BROKER_ANYKEY) {
+        if (applyPickerKeypress(pickerState, curSelected, inEvent.kbchar)) {
+            curSelected++;
         }
+    } else if (inEvent.inputEvent == INPUT_BROKER_SELECT || inEvent.inputEvent == INPUT_BROKER_RIGHT) {
+        curSelected++;
+    } else if (inEvent.inputEvent == INPUT_BROKER_LEFT) {
+        curSelected = std::max<int8_t>(0, curSelected - 1);
     }
 
-    linePointers[lineCount++] = digits.c_str();
-    linePointers[lineCount++] = arrowPointer.c_str();
+    signedDecimalValueTenths = static_cast<int16_t>(composePickerValue(pickerState));
+    signedDecimalIsNegative = pickerState.isNegative;
+    if (curSelected == static_cast<int8_t>(slotCount)) {
+        alertBannerCallback(signedDecimalValueTenths);
+        resetBanner();
+        return;
+    }
 
-    drawNotificationBox(display, state, linePointers, totalLines, 0);
+    inEvent.inputEvent = INPUT_BROKER_NONE;
+    if (alertBannerMessage[0] == '\0') {
+        return;
+    }
+
+    std::string formattedValue;
+    std::vector<int16_t> slotCharIndexBySlot;
+    buildNumericPickerDisplay(pickerState, formattedValue, slotCharIndexBySlot);
+
+    NumberPicker(display, state, lineStarts, lineCount, formattedValue, slotCharIndexBySlot.data(), slotCount, curSelected);
 }
 
 void NotificationRenderer::drawNodePicker(OLEDDisplay *display, OLEDDisplayUiState *state)
@@ -250,18 +785,7 @@ void NotificationRenderer::drawNodePicker(OLEDDisplay *display, OLEDDisplayUiSta
     // let the box drawing function calculate the widths?
 
     const char *lineStarts[MAX_LINES + 1] = {0};
-    uint16_t lineCount = 0;
-
-    // Parse lines
-    char *alertEnd = alertBannerMessage + strnlen(alertBannerMessage, sizeof(alertBannerMessage));
-    lineStarts[lineCount] = alertBannerMessage;
-
-    while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
-        lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
-        if (lineStarts[lineCount + 1][0] == '\n')
-            lineStarts[lineCount + 1] += 1;
-        lineCount++;
-    }
+    uint16_t lineCount = splitBannerMessageLines(lineStarts);
 
     // Handle input
     if (inEvent.inputEvent == INPUT_BROKER_UP || inEvent.inputEvent == INPUT_BROKER_LEFT ||
@@ -315,46 +839,29 @@ void NotificationRenderer::drawNodePicker(OLEDDisplay *display, OLEDDisplayUiSta
     for (int i = firstOptionToShow; i < alertBannerOptions && linesShown < visibleTotalLines; i++, linesShown++) {
         char tempName[48] = {0};
         meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i + 1);
-        if (node && node->has_user) {
-            const char *rawName = nullptr;
-            if (node->user.long_name[0]) {
-                rawName = node->user.long_name;
-            } else if (node->user.short_name[0]) {
-                rawName = node->user.short_name;
-            }
+        if (nodeInfoLiteHasUser(node)) {
+            const char *rawName = node->long_name[0] ? node->long_name : (node->short_name[0] ? node->short_name : nullptr);
             if (rawName) {
                 const int arrowWidth = (currentResolution == ScreenResolution::High)
                                            ? UIRenderer::measureStringWithEmotes(display, ">  <")
                                            : UIRenderer::measureStringWithEmotes(display, "><");
-                const int maxTextWidth = std::max(0, display->getWidth() - 28 - arrowWidth);
-                UIRenderer::truncateStringWithEmotes(display, rawName, tempName, sizeof(tempName), maxTextWidth);
+                const bool compactPanel = graphics::isCompactPanel(display);
+                // Compact panels: box spans the full width, so just a small edge margin.
+                const int margin = compactPanel ? 4 : 28;
+                const int maxTextWidth = std::max(0, display->getWidth() - margin - arrowWidth);
+                UIRenderer::truncateStringWithEmotes(display, rawName, tempName, sizeof(tempName), maxTextWidth,
+                                                     compactPanel ? "" : "...");
             }
-        } else {
-            snprintf(tempName, sizeof(tempName), "(%04X)", (uint16_t)(node ? (node->num & 0xFFFF) : 0));
         }
         if (!tempName[0]) {
             snprintf(tempName, sizeof(tempName), "(%04X)", (uint16_t)(node ? (node->num & 0xFFFF) : 0));
         }
+        const char *format = "%s";
         if (i == curSelected) {
             selectedNodenum = node ? node->num : 0;
-            if (currentResolution == ScreenResolution::High) {
-                strncpy(scratchLineBuffer[scratchLineNum], "> ", 3);
-                strncpy(scratchLineBuffer[scratchLineNum] + 2, tempName, sizeof(scratchLineBuffer[scratchLineNum]) - 3);
-                scratchLineBuffer[scratchLineNum][sizeof(scratchLineBuffer[scratchLineNum]) - 1] = '\0';
-                const size_t used = strnlen(scratchLineBuffer[scratchLineNum], sizeof(scratchLineBuffer[scratchLineNum]) - 1);
-                strncpy(scratchLineBuffer[scratchLineNum] + used, " <", sizeof(scratchLineBuffer[scratchLineNum]) - used - 1);
-            } else {
-                strncpy(scratchLineBuffer[scratchLineNum], ">", 2);
-                strncpy(scratchLineBuffer[scratchLineNum] + 1, tempName, sizeof(scratchLineBuffer[scratchLineNum]) - 2);
-                scratchLineBuffer[scratchLineNum][sizeof(scratchLineBuffer[scratchLineNum]) - 1] = '\0';
-                const size_t used = strnlen(scratchLineBuffer[scratchLineNum], sizeof(scratchLineBuffer[scratchLineNum]) - 1);
-                strncpy(scratchLineBuffer[scratchLineNum] + used, "<", sizeof(scratchLineBuffer[scratchLineNum]) - used - 1);
-            }
-            scratchLineBuffer[scratchLineNum][sizeof(scratchLineBuffer[scratchLineNum]) - 1] = '\0';
-        } else {
-            strncpy(scratchLineBuffer[scratchLineNum], tempName, sizeof(scratchLineBuffer[scratchLineNum]) - 1);
-            scratchLineBuffer[scratchLineNum][sizeof(scratchLineBuffer[scratchLineNum]) - 1] = '\0';
+            format = (currentResolution == ScreenResolution::High) ? "> %s <" : ">%s<";
         }
+        snprintf(scratchLineBuffer[scratchLineNum], sizeof(scratchLineBuffer[scratchLineNum]), format, tempName);
         linePointers[linesShown] = scratchLineBuffer[scratchLineNum++];
     }
     drawNotificationBox(display, state, linePointers, totalLines, firstOptionToShow);
@@ -373,23 +880,38 @@ void NotificationRenderer::drawAlertBannerOverlay(OLEDDisplay *display, OLEDDisp
     const char *lineStarts[MAX_LINES + 1] = {0};
     uint16_t lineCount = 0;
     char lineBuffer[40] = {0};
+    bool useTaggedTextBanner = ((current_notification_type == notificationTypeEnum::text_banner ||
+                                 current_notification_type == notificationTypeEnum::pairing_pin) &&
+                                alertBannerOptions == 0 && alertBannerLineCount > 0);
 
-    // Parse lines
-    char *alertEnd = alertBannerMessage + strnlen(alertBannerMessage, sizeof(alertBannerMessage));
-    lineStarts[lineCount] = alertBannerMessage;
+    if (useTaggedTextBanner) {
+        lineCount = std::min<uint8_t>(alertBannerLineCount, MAX_LINES);
+        for (uint16_t i = 0; i < lineCount; i++) {
+            lineStarts[i] = alertBannerLines[i];
+            lineLengths[i] = strlen(lineStarts[i]);
+            display->setFont(fontForBannerLine(alertBannerLineFonts[i]));
+            lineWidths[i] = display->getStringWidth(lineStarts[i], lineLengths[i], true);
+            if (lineWidths[i] > maxWidth)
+                maxWidth = lineWidths[i];
+        }
+    } else {
+        char *alertEnd = alertBannerMessage + strnlen(alertBannerMessage, sizeof(alertBannerMessage));
+        lineStarts[lineCount] = alertBannerMessage;
 
-    while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
-        lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
-        lineLengths[lineCount] = lineStarts[lineCount + 1] - lineStarts[lineCount];
-        if (lineStarts[lineCount + 1][0] == '\n')
-            lineStarts[lineCount + 1] += 1;
-        lineWidths[lineCount] = display->getStringWidth(lineStarts[lineCount], lineLengths[lineCount], true);
-        if (lineWidths[lineCount] > maxWidth)
-            maxWidth = lineWidths[lineCount];
-        lineCount++;
+        while ((lineCount < MAX_LINES) && (lineStarts[lineCount] < alertEnd)) {
+            lineStarts[lineCount + 1] = std::find((char *)lineStarts[lineCount], alertEnd, '\n');
+            lineLengths[lineCount] = lineStarts[lineCount + 1] - lineStarts[lineCount];
+            if (lineStarts[lineCount + 1][0] == '\n')
+                lineStarts[lineCount + 1] += 1;
+            lineWidths[lineCount] = display->getStringWidth(lineStarts[lineCount], lineLengths[lineCount], true);
+            if (lineWidths[lineCount] > maxWidth)
+                maxWidth = lineWidths[lineCount];
+            lineCount++;
+        }
     }
 
     // Measure option widths
+    display->setFont(FONT_SMALL);
     for (int i = 0; i < alertBannerOptions; i++) {
         optionWidths[i] = display->getStringWidth(optionsArrayPtr[i], strlen(optionsArrayPtr[i]), true);
         if (optionWidths[i] > maxWidth)
@@ -441,12 +963,15 @@ void NotificationRenderer::drawAlertBannerOverlay(OLEDDisplay *display, OLEDDisp
 
     uint16_t screenHeight = display->height();
     uint8_t effectiveLineHeight = FONT_HEIGHT_SMALL - 3;
-    uint8_t visibleTotalLines = std::min<uint8_t>(totalLines, (screenHeight - vPadding * 2) / effectiveLineHeight);
+    // Pairing PIN: pass every line, drawNotificationBox fits them (tiny panels spread them over the full screen).
+    uint8_t visibleTotalLines = (current_notification_type == notificationTypeEnum::pairing_pin)
+                                    ? totalLines
+                                    : std::min<uint8_t>(totalLines, (screenHeight - vPadding * 2) / effectiveLineHeight);
     uint8_t linesShown = lineCount;
     const char *linePointers[visibleTotalLines + 1] = {0}; // this is sort of a dynamic allocation
 
     // copy the linestarts to display to the linePointers holder
-    for (int i = 0; i < lineCount; i++) {
+    for (uint16_t i = 0; i < lineCount && i < visibleTotalLines; i++) {
         linePointers[i] = lineStarts[i];
     }
 
@@ -469,16 +994,8 @@ void NotificationRenderer::drawAlertBannerOverlay(OLEDDisplay *display, OLEDDisp
 
     for (int i = firstOptionToShow; i < alertBannerOptions && linesShown < visibleTotalLines; i++, linesShown++) {
         if (i == curSelected) {
-            if (currentResolution == ScreenResolution::High) {
-                strncpy(lineBuffer, "> ", 3);
-                strncpy(lineBuffer + 2, optionsArrayPtr[i], 36);
-                strncpy(lineBuffer + strlen(optionsArrayPtr[i]) + 2, " <", 3);
-            } else {
-                strncpy(lineBuffer, ">", 2);
-                strncpy(lineBuffer + 1, optionsArrayPtr[i], 37);
-                strncpy(lineBuffer + strlen(optionsArrayPtr[i]) + 1, "<", 2);
-            }
-            lineBuffer[39] = '\0';
+            snprintf(lineBuffer, sizeof(lineBuffer), (currentResolution == ScreenResolution::High) ? "> %s <" : ">%s<",
+                     optionsArrayPtr[i]);
             linePointers[linesShown] = lineBuffer;
         } else {
             linePointers[linesShown] = optionsArrayPtr[i];
@@ -503,6 +1020,9 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
     bool needs_bell = false;
     uint16_t lineWidths[totalLines] = {0};
     uint16_t lineLengths[totalLines] = {0};
+    BannerFont lineFonts[totalLines] = {};
+    uint8_t lineEffectiveHeights[totalLines] = {0};
+    const char *renderLines[totalLines] = {0};
 
     if (maxWidth != 0)
         is_picker = true;
@@ -515,23 +1035,30 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
     uint16_t widestLineWithBars = 0;
 
     while (lines[lineCount] != nullptr) {
-        auto newlinePointer = strchr(lines[lineCount], '\n');
+        BannerFont lineFont = BANNER_FONT_DEFAULT;
+        const char *renderText = resolveBannerLine(lineCount, lines[lineCount], lineFont);
+        renderLines[lineCount] = renderText;
+        lineFonts[lineCount] = lineFont;
+        lineEffectiveHeights[lineCount] = effectiveLineHeightForBannerLine(lineFont);
+        display->setFont(fontForBannerLine(lineFont));
+
+        auto newlinePointer = strchr(renderText, '\n');
         if (newlinePointer)
-            lineLengths[lineCount] = (newlinePointer - lines[lineCount]); // Check for newlines first
-        else // if the newline wasn't found, then pull string length from strlen
-            lineLengths[lineCount] = strlen(lines[lineCount]);
+            lineLengths[lineCount] = (newlinePointer - renderText);
+        else
+            lineLengths[lineCount] = strlen(renderText);
 
         if (current_notification_type == notificationTypeEnum::node_picker) {
             char measureBuffer[64] = {0};
-            strncpy(measureBuffer, lines[lineCount], std::min<size_t>(lineLengths[lineCount], sizeof(measureBuffer) - 1));
+            strncpy(measureBuffer, renderText, std::min<size_t>(lineLengths[lineCount], sizeof(measureBuffer) - 1));
             lineWidths[lineCount] = UIRenderer::measureStringWithEmotes(display, measureBuffer);
         } else {
-            lineWidths[lineCount] = display->getStringWidth(lines[lineCount], lineLengths[lineCount], true);
+            lineWidths[lineCount] = display->getStringWidth(renderText, lineLengths[lineCount], true);
         }
 
         // Consider extra width for signal bars on lines that contain "Signal:"
         uint16_t potentialWidth = lineWidths[lineCount];
-        if (graphics::bannerSignalBars >= 0 && strncmp(lines[lineCount], "Signal:", 7) == 0) {
+        if (graphics::bannerSignalBars >= 0 && strncmp(renderText, "Signal:", 7) == 0) {
             const int totalBars = 5;
             const int barWidth = 3;
             const int barSpacing = 2;
@@ -567,8 +1094,27 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
 
     uint16_t screenHeight = display->height();
     uint8_t effectiveLineHeight = FONT_HEIGHT_SMALL - 3;
-    uint8_t visibleTotalLines = std::min<uint8_t>(lineCount, (screenHeight - vPadding * 2) / effectiveLineHeight);
-    uint16_t contentHeight = visibleTotalLines * effectiveLineHeight;
+    uint8_t visibleTotalLines = 0;
+    uint16_t contentHeight = 0;
+#if defined(OLED_TINY)
+    // Tiny panels: the pairing PIN takes the whole screen, all lines shown and spread evenly over it.
+    const bool fullScreenPin = (current_notification_type == notificationTypeEnum::pairing_pin);
+#else
+    const bool fullScreenPin = false;
+#endif
+    const uint16_t availableHeight = (screenHeight > (vPadding * 2)) ? (screenHeight - vPadding * 2) : 0;
+    for (uint8_t i = 0; i < lineCount; i++) {
+        uint8_t thisLineHeight = lineEffectiveHeights[i] ? lineEffectiveHeights[i] : effectiveLineHeight;
+        if (!fullScreenPin && contentHeight + thisLineHeight > availableHeight) {
+            break;
+        }
+        contentHeight += thisLineHeight;
+        visibleTotalLines++;
+    }
+    if (visibleTotalLines == 0 && lineCount > 0) {
+        visibleTotalLines = 1;
+        contentHeight = lineEffectiveHeights[0] ? lineEffectiveHeights[0] : effectiveLineHeight;
+    }
     uint16_t boxHeight = contentHeight + vPadding * 2;
     if (visibleTotalLines == 1) {
         boxHeight += (currentResolution == ScreenResolution::High) ? 4 : 3;
@@ -580,18 +1126,25 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
     }
     int16_t boxTop = (display->height() / 2) - (boxHeight / 2);
     boxHeight += (currentResolution == ScreenResolution::High) ? 2 : 1;
+    if (fullScreenPin || graphics::isCompactPanel(display)) {
+        boxLeft = 0;
+        boxTop = 0;
+        boxWidth = display->width();
+        boxHeight = display->height();
+    } else {
 #if defined(OLED_TINY)
-    if (visibleTotalLines == 1) {
-        boxTop += 25;
-    }
-    if (alertBannerOptions < 3) {
-        int missingLines = 3 - alertBannerOptions;
-        int moveUp = missingLines * (effectiveLineHeight / 2);
-        boxTop -= moveUp;
-        if (boxTop < 0)
-            boxTop = 0;
-    }
+        if (visibleTotalLines == 1) {
+            boxTop += 25;
+        }
+        if (alertBannerOptions < 3) {
+            int missingLines = 3 - alertBannerOptions;
+            int moveUp = missingLines * (effectiveLineHeight / 2);
+            boxTop -= moveUp;
+            if (boxTop < 0)
+                boxTop = 0;
+        }
 #endif
+    }
 
     // Draw Box
     display->setColor(BLACK);
@@ -608,18 +1161,29 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
     display->fillRect(boxLeft, boxTop + boxHeight - 1, 1, 1);
     display->fillRect(boxLeft + boxWidth - 1, boxTop + boxHeight - 1, 1, 1);
     display->setColor(WHITE);
+#if GRAPHICS_TFT_COLORING_ENABLED
+    registerTFTActionMenuRegions(boxLeft, boxTop, boxWidth, boxHeight);
+#endif
 
     // Draw Content
     int16_t lineY = boxTop + vPadding;
-    for (int i = 0; i < lineCount; i++) {
+    for (int i = 0; i < visibleTotalLines; i++) {
+        display->setFont(fontForBannerLine(lineFonts[i]));
+        int16_t thisLineHeight = lineEffectiveHeights[i] ? lineEffectiveHeights[i] : effectiveLineHeight;
+        if (fullScreenPin) {
+            // Equal slots over the full height (10 rows each on a 32px panel, glyphs sit in rows 3..9).
+            thisLineHeight = boxHeight / visibleTotalLines;
+            lineY = i * thisLineHeight;
+        }
         int16_t textX = boxLeft + (boxWidth - lineWidths[i]) / 2;
         if (needs_bell && i == 0) {
-            int bellY = lineY + (FONT_HEIGHT_SMALL - 8) / 2;
+            int fontHeight = thisLineHeight + 3;
+            int bellY = lineY + (fontHeight - 8) / 2;
             display->drawXbm(textX - 10, bellY, 8, 8, bell_alert);
             display->drawXbm(textX + lineWidths[i] + 2, bellY, 8, 8, bell_alert);
         }
         char lineBuffer[lineLengths[i] + 1];
-        strncpy(lineBuffer, lines[i], lineLengths[i]);
+        strncpy(lineBuffer, renderLines[i], lineLengths[i]);
         lineBuffer[lineLengths[i]] = '\0';
         // Determine if this is a pop-up or a pick list
         if (alertBannerOptions > 0 && i == 0) {
@@ -630,16 +1194,30 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
             if (strchr(lineBuffer, 'p') || strchr(lineBuffer, 'g') || strchr(lineBuffer, 'y') || strchr(lineBuffer, 'j')) {
                 background_yOffset = -1;
             }
-            display->fillRect(boxLeft, boxTop + 1, boxWidth, effectiveLineHeight - background_yOffset);
+            const int16_t titleBarY = boxTop + 1;
+            const int16_t titleBarHeight = effectiveLineHeight - background_yOffset;
+            display->fillRect(boxLeft, titleBarY, boxWidth, titleBarHeight);
+#if GRAPHICS_TFT_COLORING_ENABLED
+            if (alertBannerOptions > 0) {
+                const uint16_t titleTextColor =
+                    (getActiveTheme().id == ThemeID::DefaultLight) ? TFTPalette::Black : getThemeHeaderText();
+                // Keep title role away from border/corner pixels so rounded-corner masks are not remapped to the title text
+                // color.
+                if (boxWidth > 2 && titleBarHeight > 0) {
+                    setAndRegisterTFTColorRole(TFTColorRole::ActionMenuTitle, getThemeHeaderBg(), titleTextColor, boxLeft + 1,
+                                               titleBarY, boxWidth - 2, titleBarHeight);
+                }
+            }
+#endif
             display->setColor(BLACK);
-            int yOffset = 3;
+            const int yOffset = graphics::isCompactPanel(display) ? 2 : 3;
             if (current_notification_type == notificationTypeEnum::node_picker) {
                 UIRenderer::drawStringWithEmotes(display, textX, lineY - yOffset, lineBuffer, FONT_HEIGHT_SMALL, 1, false);
             } else {
                 display->drawString(textX, lineY - yOffset, lineBuffer);
             }
             display->setColor(WHITE);
-            lineY += (effectiveLineHeight - 2 - background_yOffset);
+            lineY += (thisLineHeight - 2 - background_yOffset);
         } else {
             // Pop-up
             // If this is the Signal line, center text + bars as one group
@@ -650,6 +1228,7 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
                 const int barSpacing = 2;
                 const int barHeightStep = 2;
                 const int gap = 6;
+                const int maxBarHeight = totalBars * barHeightStep;
 
                 int textWidth = display->getStringWidth(lineBuffer, strlen(lineBuffer), true);
                 int barsWidth = totalBars * barWidth + (totalBars - 1) * barSpacing + gap;
@@ -664,6 +1243,20 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
 
                 int baseX = groupStartX + textWidth + gap;
                 int baseY = lineY + effectiveLineHeight - 1;
+#if GRAPHICS_TFT_COLORING_ENABLED
+                if (graphics::bannerSignalBars > 0) {
+                    uint16_t signalBarsColor = TFTPalette::Medium;
+                    if (graphics::bannerSignalBars <= 1) {
+                        signalBarsColor = TFTPalette::Bad;
+                    } else if (graphics::bannerSignalBars >= 4) {
+                        signalBarsColor = TFTPalette::Good;
+                    }
+                    const int activeBars = min(graphics::bannerSignalBars, totalBars);
+                    const int regionWidth = activeBars * barWidth + (activeBars - 1) * barSpacing;
+                    setAndRegisterTFTColorRole(TFTColorRole::SignalBars, signalBarsColor, TFTPalette::Black, baseX,
+                                               baseY - maxBarHeight, regionWidth, maxBarHeight);
+                }
+#endif
                 for (int b = 0; b < totalBars; b++) {
                     int barHeight = (b + 1) * barHeightStep;
                     int x = baseX + b * (barWidth + barSpacing);
@@ -682,7 +1275,7 @@ void NotificationRenderer::drawNotificationBox(OLEDDisplay *display, OLEDDisplay
                     display->drawString(textX, lineY, lineBuffer);
                 }
             }
-            lineY += (effectiveLineHeight);
+            lineY += thisLineHeight;
         }
     }
 
@@ -738,10 +1331,9 @@ void NotificationRenderer::drawTextInput(OLEDDisplay *display, OLEDDisplayUiStat
             // Cancel virtual keyboard - call callback with empty string to indicate timeout
             auto callback = textInputCallback; // Store callback before clearing
 
-            // Clean up first to prevent re-entry
-            delete virtualKeyboard;
-            virtualKeyboard = nullptr;
-            textInputCallback = nullptr;
+            // Clean up first to prevent re-entry. The keyboard belongs to OnScreenKeyboardModule; only stop()
+            // may free it, and it clears virtualKeyboard/textInputCallback for us.
+            OnScreenKeyboardModule::instance().stop(false);
             resetBanner();
 
             // Call callback after cleanup
@@ -760,9 +1352,7 @@ void NotificationRenderer::drawTextInput(OLEDDisplay *display, OLEDDisplayUiStat
             bool handled = OnScreenKeyboardModule::processVirtualKeyboardInput(inEvent, virtualKeyboard);
             if (!handled && inEvent.inputEvent == INPUT_BROKER_CANCEL) {
                 auto callback = textInputCallback;
-                delete virtualKeyboard;
-                virtualKeyboard = nullptr;
-                textInputCallback = nullptr;
+                OnScreenKeyboardModule::instance().stop(false); // sole owner of the keyboard; also clears our aliases
                 resetBanner();
                 if (callback) {
                     callback("");
@@ -793,12 +1383,13 @@ void NotificationRenderer::drawTextInput(OLEDDisplay *display, OLEDDisplayUiStat
         // Clear the screen to avoid overlapping with underlying frames or overlays
         display->setColor(BLACK);
         display->fillRect(0, 0, display->getWidth(), display->getHeight());
+#if GRAPHICS_TFT_COLORING_ENABLED
+        // and their colors: the message bubbles of the frame underneath stayed on a TFT
+        resetTFTColorRegions(display->getWidth(), display->getHeight());
+#endif
         display->setColor(WHITE);
         // Draw the virtual keyboard
         virtualKeyboard->draw(display, 0, 0);
-
-        // Draw transient popup overlay (if any) managed by OnScreenKeyboardModule
-        OnScreenKeyboardModule::instance().drawPopupOverlay(display);
     } else {
         // If virtualKeyboard is null, reset the banner to avoid getting stuck
         LOG_INFO("Virtual keyboard is null - resetting banner");
@@ -808,14 +1399,16 @@ void NotificationRenderer::drawTextInput(OLEDDisplay *display, OLEDDisplayUiStat
 
 bool NotificationRenderer::isOverlayBannerShowing()
 {
-    return strlen(alertBannerMessage) > 0 && (alertBannerUntil == 0 || millis() <= alertBannerUntil);
+    // Here 0 means "show indefinitely", so it must short-circuit the comparison.
+    return strlen(alertBannerMessage) > 0 && (alertBannerUntil == 0 || !Throttle::deadlinePassed(alertBannerUntil));
 }
 
-void NotificationRenderer::showKeyboardMessagePopupWithTitle(const char *title, const char *content, uint32_t durationMs)
+bool NotificationRenderer::isMenuShowing()
 {
-    if (!title || !content || current_notification_type != notificationTypeEnum::text_input)
-        return;
-    OnScreenKeyboardModule::instance().showPopup(title, content, durationMs);
+    // A menu, picker, keyboard, or pairing-PIN overlay - anything interactive, as opposed to a plain
+    // informational text banner (which has no options and type text_banner). Menus don't set a
+    // notificationType of their own, so options are the only thing distinguishing them.
+    return isOverlayBannerShowing() && (alertBannerOptions > 0 || current_notification_type != notificationTypeEnum::text_banner);
 }
 
 } // namespace graphics
