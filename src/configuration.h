@@ -500,6 +500,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef BASEUI_HAS_GAMES
 #define BASEUI_HAS_GAMES 0
 #endif
+// Opt-in: use the weather layout on supported BaseUI displays; enable with -DBASEUI_HAS_WEATHER=1.
+#ifndef BASEUI_HAS_WEATHER
+#define BASEUI_HAS_WEATHER 0
+#endif
 #ifndef HAS_WIRE
 #define HAS_WIRE 0
 #endif

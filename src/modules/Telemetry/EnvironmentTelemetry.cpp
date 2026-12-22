@@ -162,6 +162,9 @@ extern void drawCommonHeader(OLEDDisplay *display, int16_t x, int16_t y, const c
 #include "Sensor/AddI2CSensorTemplate.h"
 #include "graphics/ScreenFonts.h"
 #include <Throttle.h>
+#if HAS_SCREEN && BASEUI_HAS_WEATHER
+#include "graphics/draw/EnvironmentRenderer.h"
+#endif
 
 EnvironmentTelemetryModule *environmentTelemetryModule = nullptr;
 
@@ -619,6 +622,11 @@ void EnvironmentTelemetryModule::drawFrame(OLEDDisplay *display, OLEDDisplayUiSt
     }
 
     const auto &m = telemetry.variant.environment_metrics;
+
+#if BASEUI_HAS_WEATHER
+    if (graphics::EnvironmentRenderer::drawWeatherMetrics(display, telemetry, *lastMeasurementPacket, x, y))
+        return;
+#endif
 
     // Check if any telemetry field has valid data
     bool hasAny = m.has_temperature || m.has_relative_humidity || m.barometric_pressure != 0 || m.has_iaq || m.voltage != 0 ||
