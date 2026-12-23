@@ -131,6 +131,10 @@ int InputBroker::handleInputEvent(const InputEvent *event)
     bool screenWasOff = false;
     if (screen) {
         screenWasOff = !screen->isScreenOn();
+#if BASEUI_HAS_WEATHER_IDLE
+        // The first input wakes the room display without navigating away from its env frame.
+        screenWasOff = screenWasOff || screen->isWeatherIdle();
+#endif
     }
 #endif
     hasInput = true;

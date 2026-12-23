@@ -285,6 +285,10 @@ static void darkEnter()
 {
     LOG_POWERFSM("State: darkEnter");
     setBluetoothEnableUnlessRestarting();
+#if HAS_SCREEN && BASEUI_HAS_WEATHER_IDLE
+    if (screen && screen->setWeatherIdle(true))
+        return;
+#endif
     if (screen)
         screen->setOn(false);
     // Screen timeout enters DARK; ensure backlight also turns off.

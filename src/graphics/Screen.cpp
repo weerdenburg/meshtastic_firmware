@@ -725,6 +725,9 @@ void Screen::handleSetOn(bool on, FrameCallback einkScreensaver)
     if (!useDisplay)
         return;
 
+#if BASEUI_HAS_WEATHER_IDLE
+    setWeatherIdle(false);
+#endif
     if (on != screenOn) {
         // Here rather than in setOn(): turning on is queued, and a later off can overtake it
         if (cardKbI2cImpl)
@@ -1319,6 +1322,10 @@ int32_t Screen::runOnce()
 
     // this must be before the frameState == FIXED check, because we always
     // want to draw at least one FIXED frame before doing forceDisplay
+#if BASEUI_HAS_WEATHER_IDLE
+    if (weatherIdle && !setWeatherIdle(true))
+        handleSetOn(false);
+#endif
     updateUiFrame(ui);
 
     // Switch to a low framerate (to save CPU) when we are not in transition
@@ -1350,7 +1357,11 @@ int32_t Screen::runOnce()
     // standard screen switching is stopped.
     if (showingNormalScreen) {
         // standard screen loop handling here
-        if (config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
+        if (
+#if BASEUI_HAS_WEATHER_IDLE
+            !weatherIdle &&
+#endif
+            config.display.auto_screen_carousel_secs > 0 && !hasModalModule() &&
             NotificationRenderer::current_notification_type != notificationTypeEnum::text_input &&
             !Throttle::isWithinTimespanMs(lastScreenTransition, config.display.auto_screen_carousel_secs * 1000)) {
 

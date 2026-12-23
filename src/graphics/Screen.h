@@ -314,6 +314,11 @@ class Screen : public concurrency::OSThread
     bool isInteractionBusy();
 
     bool isScreenOn() { return screenOn; }
+#if BASEUI_HAS_WEATHER_IDLE
+    bool isWeatherIdle() const { return weatherIdle; }
+    bool isWeatherIdleEnabled() const;
+    bool setWeatherIdle(bool idle);
+#endif
 
     // Stores the last 4 of our hardware ID, to make finding the device for pairing easier
     // FIXME: Needs refactoring and getMacAddr needs to be moved to a utility class
@@ -885,6 +890,9 @@ class Screen : public concurrency::OSThread
     bool useDisplay = false;
     /// Whether the display is currently powered
     bool screenOn = false;
+#if BASEUI_HAS_WEATHER_IDLE
+    bool weatherIdle = false;
+#endif
     // Whether we are showing the regular screen (as opposed to booth screen or
     // Bluetooth PIN screen)
     bool showingNormalScreen = false;

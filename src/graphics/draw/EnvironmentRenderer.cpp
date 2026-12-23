@@ -5,6 +5,9 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "graphics/ScreenFonts.h"
+#if BASEUI_HAS_WEATHER_IDLE
+#include "graphics/Screen.h"
+#endif
 #include "graphics/SharedUIDisplay.h"
 #include "modules/Telemetry/UnitConversions.h"
 #include <pb_common.h>
@@ -78,10 +81,15 @@ bool drawWeatherMetrics(OLEDDisplay *display, const meshtastic_Telemetry &teleme
         (!local && display->getStringWidth(source) > 28))
         return false;
 
-    // Use the common header so inversion, status icons and display preferences stay consistent.
+#if BASEUI_HAS_WEATHER_IDLE
+    const bool idle = screen && screen->isWeatherIdle();
+#else
+    const bool idle = false;
+#endif
+    // Use the clock's dark header style for the weather icon layout.
     display->clear();
-    graphics::drawCommonHeader(display, x, y, local ? "Env." : source.c_str());
-    const int temperatureY = y + FONT_HEIGHT_SMALL + BASEUI_HEADER_MARGIN + 4;
+    graphics::drawCommonHeader(display, x, y, local ? "" : source.c_str(), true, false, true);
+    const int temperatureY = y + FONT_HEIGHT_SMALL + BASEUI_HEADER_MARGIN + 3;
 
     // Keep each reading in its own slot; absent measurements must not appear as zero.
     if (metrics.has_temperature) {
@@ -91,7 +99,7 @@ bool drawWeatherMetrics(OLEDDisplay *display, const meshtastic_Telemetry &teleme
         display->setFont(FONT_MEDIUM);
         display->drawString(x + 25 + temperatureWidth + 3, temperatureY - 1, unit);
     }
-    const int lowerY = y + 37;
+    const int lowerY = y + 39;
     if (metrics.has_relative_humidity) {
         display->drawXbm(x + 5, lowerY + 3, weatherHumidityWidth, weatherHumidityHeight, weatherHumidity);
         display->setFont(FONT_MEDIUM);
@@ -115,7 +123,8 @@ bool drawWeatherMetrics(OLEDDisplay *display, const meshtastic_Telemetry &teleme
                                               : String(ageSecs) + "s";
         display->drawString(x + 25, lowerY + 12, age);
     }
-    graphics::drawCommonFooter(display, x, y);
+    if (!idle)
+        graphics::drawCommonFooter(display, x, y);
     return true;
 }
 

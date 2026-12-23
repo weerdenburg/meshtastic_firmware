@@ -504,6 +504,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef BASEUI_HAS_WEATHER
 #define BASEUI_HAS_WEATHER 0
 #endif
+// Opt-in: keep environmental telemetry visible at reduced brightness after the screen timeout.
+#ifndef BASEUI_HAS_WEATHER_IDLE
+#define BASEUI_HAS_WEATHER_IDLE 0
+#endif
 #ifndef HAS_WIRE
 #define HAS_WIRE 0
 #endif
